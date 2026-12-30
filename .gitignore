@@ -1,0 +1,17 @@
+# .NET build output
+**/bin/
+**/obj/
+tools/EBikeStudio/publish/
+
+# IDE / editor
+.vs/
+.idea/
+*.user
+*.suo
+
+# OS
+Thumbs.db
+.DS_Store
+
+# STM32CubeIDE build output
+STM32CubeIDE/Debug/
