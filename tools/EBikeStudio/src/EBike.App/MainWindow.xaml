@@ -104,6 +104,31 @@
             <Setter Property="FontWeight" Value="SemiBold"/>
             <Setter Property="Margin" Value="0,0,0,8"/>
         </Style>
+
+        <Style x:Key="InputBox" TargetType="TextBox">
+            <Setter Property="Background" Value="#3B4759"/>
+            <Setter Property="Foreground" Value="#FFFFFF"/>
+            <Setter Property="CaretBrush" Value="#FFFFFF"/>
+            <Setter Property="BorderBrush" Value="#4A566B"/>
+            <Setter Property="BorderThickness" Value="1"/>
+            <Setter Property="Padding" Value="6,4"/>
+            <Setter Property="FontSize" Value="12.5"/>
+            <Setter Property="VerticalContentAlignment" Value="Center"/>
+        </Style>
+
+        <Style x:Key="FieldLabel" TargetType="TextBlock">
+            <Setter Property="Foreground" Value="#AEB6C4"/>
+            <Setter Property="FontSize" Value="12.5"/>
+            <Setter Property="VerticalAlignment" Value="Center"/>
+            <Setter Property="Margin" Value="0,0,8,0"/>
+        </Style>
+
+        <Style x:Key="SectionLabel" TargetType="TextBlock">
+            <Setter Property="Foreground" Value="#8FA0B8"/>
+            <Setter Property="FontSize" Value="12"/>
+            <Setter Property="FontWeight" Value="SemiBold"/>
+            <Setter Property="Margin" Value="0,10,0,6"/>
+        </Style>
     </Window.Resources>
 
     <Grid>
@@ -120,6 +145,8 @@
                            Foreground="#E8EAED" VerticalAlignment="Center" Margin="0,0,18,0"/>
                 <Button DockPanel.Dock="Left" x:Name="StartSimBtn" Content="▶ 開始模擬" Click="StartSimBtn_Click"/>
                 <Button DockPanel.Dock="Left" x:Name="StopSimBtn" Content="■ 停止" Click="StopSimBtn_Click" IsEnabled="False"/>
+                <Button DockPanel.Dock="Left" x:Name="ConnectBtn" Content="▶ 連線" Click="ConnectBtn_Click" Visibility="Collapsed"/>
+                <Button DockPanel.Dock="Left" x:Name="DisconnectBtn" Content="■ 中斷" Click="DisconnectBtn_Click" IsEnabled="False" Visibility="Collapsed"/>
                 <Border DockPanel.Dock="Left" Width="1" Background="#363E4B" Margin="4,0,12,0"/>
                 <Button DockPanel.Dock="Left" x:Name="RecordBtn" Content="● 開始錄製 CSV" Click="RecordBtn_Click"/>
                 <Button DockPanel.Dock="Left" x:Name="OpenCsvBtn" Content="開啟 CSV 回放" Click="OpenCsvBtn_Click"/>
@@ -136,9 +163,10 @@
                 <ColumnDefinition Width="*"/>
             </Grid.ColumnDefinitions>
 
-            <!-- Left: parameters -->
+            <!-- Left: parameters (simulation) / device control (hardware) -->
             <Border Grid.Column="0" Background="#20242C" CornerRadius="4" Padding="12" Margin="0,0,12,0">
-                <DockPanel>
+                <Grid>
+                <DockPanel x:Name="SimPanel">
                     <StackPanel DockPanel.Dock="Top" Orientation="Horizontal" Margin="0,0,0,10">
                         <TextBlock Text="設定參數" Style="{StaticResource PanelTitle}" Margin="0,0,10,0"/>
                         <TextBlock x:Name="DeviceInfoText" Text="模擬裝置（記憶體參數表）" Foreground="#7E8899"
@@ -175,6 +203,76 @@
                         </DataGrid.Columns>
                     </DataGrid>
                 </DockPanel>
+
+                <!-- Hardware control panel (UART / CAN) -->
+                <ScrollViewer x:Name="DevicePanel" Visibility="Collapsed" VerticalScrollBarVisibility="Auto">
+                    <StackPanel>
+                        <StackPanel Orientation="Horizontal" Margin="0,0,0,10">
+                            <TextBlock Text="馬達控制" Style="{StaticResource PanelTitle}" Margin="0,0,10,0"/>
+                            <TextBlock x:Name="LinkNameText" Text="" Foreground="#7E8899" FontSize="11.5" VerticalAlignment="Center"/>
+                        </StackPanel>
+
+                        <TextBlock Text="連線狀態" Style="{StaticResource SectionLabel}" Margin="0,0,0,6"/>
+                        <Border Background="#22272F" CornerRadius="3" Padding="10" BorderBrush="#363E4B" BorderThickness="1">
+                            <StackPanel>
+                                <TextBlock x:Name="DeviceStateText" Text="尚未連線" Foreground="#E8EAED" FontSize="13"/>
+                                <TextBlock x:Name="DeviceFaultText" Text="" Foreground="#8FA0B8" FontSize="12" Margin="0,4,0,0" TextWrapping="Wrap"/>
+                            </StackPanel>
+                        </Border>
+
+                        <TextBlock Text="啟停與故障" Style="{StaticResource SectionLabel}"/>
+                        <UniformGrid Columns="3">
+                            <Button x:Name="StartMotorBtn" Content="啟動" Click="StartMotorBtn_Click" IsEnabled="False" Margin="0,0,4,0"/>
+                            <Button x:Name="StopMotorBtn" Content="停止" Click="StopMotorBtn_Click" IsEnabled="False" Margin="4,0,4,0"/>
+                            <Button x:Name="AckFaultBtn" Content="故障確認" Click="AckFaultBtn_Click" IsEnabled="False" Margin="4,0,0,0"/>
+                        </UniformGrid>
+
+                        <TextBlock Text="調速" Style="{StaticResource SectionLabel}"/>
+                        <Grid Margin="0,0,0,6">
+                            <Grid.ColumnDefinitions>
+                                <ColumnDefinition Width="Auto"/>
+                                <ColumnDefinition Width="*"/>
+                                <ColumnDefinition Width="Auto"/>
+                                <ColumnDefinition Width="*"/>
+                            </Grid.ColumnDefinitions>
+                            <TextBlock Grid.Column="0" Text="目標 rpm" Style="{StaticResource FieldLabel}"/>
+                            <TextBox Grid.Column="1" x:Name="SpeedTargetBox" Style="{StaticResource InputBox}" Text="1440"/>
+                            <TextBlock Grid.Column="2" Text="斜坡 ms" Style="{StaticResource FieldLabel}" Margin="10,0,8,0"/>
+                            <TextBox Grid.Column="3" x:Name="RampMsBox" Style="{StaticResource InputBox}" Text="1000"/>
+                        </Grid>
+                        <Button x:Name="ApplySpeedBtn" Content="套用轉速" Click="ApplySpeedBtn_Click" IsEnabled="False" HorizontalAlignment="Stretch"/>
+                        <TextBlock Text="目標轉速 0..4500 rpm；斜坡 0 ms 為立即生效" Foreground="#606978" FontSize="11" Margin="0,4,0,0" TextWrapping="Wrap"/>
+
+                        <!-- CAN-only wheel settings -->
+                        <StackPanel x:Name="WheelPanel" Visibility="Collapsed">
+                            <TextBlock Text="輪徑 / 輪周（CAN）" Style="{StaticResource SectionLabel}"/>
+                            <Grid Margin="0,0,0,6">
+                                <Grid.ColumnDefinitions>
+                                    <ColumnDefinition Width="Auto"/>
+                                    <ColumnDefinition Width="*"/>
+                                    <ColumnDefinition Width="Auto"/>
+                                </Grid.ColumnDefinitions>
+                                <TextBlock Grid.Column="0" Text="輪徑 mm" Style="{StaticResource FieldLabel}"/>
+                                <TextBox Grid.Column="1" x:Name="WheelDiaBox" Style="{StaticResource InputBox}" Text="660"/>
+                                <Button Grid.Column="2" x:Name="ApplyDiaBtn" Content="套用" Click="ApplyDiaBtn_Click" IsEnabled="False" Margin="8,0,0,0"/>
+                            </Grid>
+                            <Grid Margin="0,0,0,6">
+                                <Grid.ColumnDefinitions>
+                                    <ColumnDefinition Width="Auto"/>
+                                    <ColumnDefinition Width="*"/>
+                                    <ColumnDefinition Width="Auto"/>
+                                </Grid.ColumnDefinitions>
+                                <TextBlock Grid.Column="0" Text="輪周 mm" Style="{StaticResource FieldLabel}"/>
+                                <TextBox Grid.Column="1" x:Name="WheelCircBox" Style="{StaticResource InputBox}" Text="2073"/>
+                                <Button Grid.Column="2" x:Name="ApplyCircBtn" Content="套用" Click="ApplyCircBtn_Click" IsEnabled="False" Margin="8,0,0,0"/>
+                            </Grid>
+                            <TextBlock Text="輪徑 50..3200 mm；輪周 100..10000 mm" Foreground="#606978" FontSize="11" TextWrapping="Wrap"/>
+                        </StackPanel>
+
+                        <TextBlock x:Name="DeviceHintText" Text="按「連線」開始接收狀態" Foreground="#8FA0B8" FontSize="12" Margin="0,14,0,0" TextWrapping="Wrap"/>
+                    </StackPanel>
+                </ScrollViewer>
+                </Grid>
             </Border>
 
             <!-- Right: charts -->

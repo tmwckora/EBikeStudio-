@@ -1,106 +1,192 @@
-# t8 序列埠協定（USART5 · 115200 8N1）
+# EBike Studio 通訊協定（UART ASPEP／CAN BUS）
 
-PC 上位機（`tools/EBikeStudio`）與 t8（STM32G0B1）之間的點對點二進位協定。
+上位機 `tools/EBikeStudio` 同時支援兩種實體埠，**啟動時先選擇埠別**，再依所选埠進行通訊：
 
-## 1. 實體層
+| 模式 | 實體層 | 協定 | 用途 |
+|------|--------|------|------|
+| UART | USART3，921600 8N1 | ST MCSDK **ASPEP + MCP** | 馬達監控與控制（握手、讀狀態、啟停／調速／故障確認） |
+| CAN  | FDCAN1，Classic CAN 500 kbit/s | 自訂 **can_motor** 幀（0x100~0x104） | 馬達監控與控制＋輪徑／輪周／里程 |
+| 模擬 | 無 | 內部訊號產生器 | 離線展示參數表、波形、CSV 錄製／回放 |
 
-| 項目 | 值 |
-|---|---|
-| 介面 | USART5：PD2 = RX、PD3 = TX（AF3），3.3V TTL |
-| 格式 | 115200 baud、8N1、無流量控制 |
-| 傳輸方向 | PC → t8：請求；t8 → PC：回應 + 週期遙測（事件） |
-| 位元組序 | 多個位元組一律 little-endian（低 byte 先送） |
+韌體端對應：`D:\allen\FW`（`Src/usart.c`、`Src/aspep.c`、`Src/mcp.c`、`Src/sync_registers.c`、`STM32CubeIDE/UserApp/can_motor.c`、`Src/fdcan.c`）。
 
-USB-TTL 轉接器接法：轉接器 TX → PD2、RX → PD3、GND → GND（不接 3.3V 若板子已自供電）。
+---
 
-## 2. 封包格式
+## 1. UART — ASPEP + MCP
+
+### 1.1 實體層
+- USART3，**921600 baud、8N1**，腳位 PB10 (RX)／PB11 (TX)，DMA 收發。
+- 上位機以 `System.IO.Ports` 開啟相同鮑率；位元組流皆為 **little-endian**。
+
+### 1.2 ASPEP 封包
+每個封包以 4-byte header 開頭：
 
 ```
-+--------+--------+-----+-----+------------------+--------------+
-| 0xA5   | 0x5A   | CMD | LEN | PAYLOAD[LEN]     | CRC16 (lo,hi)|
-+--------+--------+-----+-----+------------------+--------------+
-   SOF 2 bytes        1B    1B    0..48 bytes      2B
+bit 31..28 : CRC-4（多項式 x^4+x+1，對低 28 bit 計算）
+bit 27..0  : 依封包型別而定
+bit 3..0   : 封包型別
 ```
 
-- `CMD`
-  - `0x01..0x3F`：請求（PC → t8）
-  - `0x80 | CMD`：該請求的回應（t8 → PC）
-  - `0x40..0x7F`：非同步事件（t8 → PC）
-- `LEN`：payload 長度，上限 48（`HOSTLINK_MAX_PAYLOAD`）
-- `CRC16`：CRC-16/CCITT-FALSE（poly `0x1021`、init `0xFFFF`、無 reflect、無 xorout），
-  計算範圍為 `CMD, LEN, PAYLOAD`（不含 SOF 與 CRC 本身），低 byte 先送。
-- 回應的第一個 payload byte 一律是狀態碼：
+| 型別 | 值 | 方向 | 說明 |
+|------|----|------|------|
+| BEACON | 0x5 | 雙向 | 能力協商，header-only |
+| PING | 0x6 | 雙向 | 建立連線，header-only |
+| DATA_PACKET | 0x9 | 主機→韌體 | 資料封包，後接 payload |
+| SYNC (ACK) | 0xA | 韌體→主機 | 同步回應，後接 payload |
+| NACK | 0xF | 韌體→主機 | 錯誤回報，header-only |
 
-| 狀態 | 值 | 說明 |
-|---|---|---|
-| `OK` | 0 | 成功 |
-| `UNKNOWN_CMD` | 1 | 不認識的 CMD |
-| `UNKNOWN_PARAM` | 2 | 不存在的參數 ID |
-| `OUT_OF_RANGE` | 3 | 數值超出允許範圍 |
-| `BAD_LENGTH` | 4 | payload 長度不符 |
-| `FLASH_ERROR` | 5 | 寫入 Flash 失敗 |
-| `NOT_SUPPORTED` | 6 | 目前狀態不支援 |
+- **CRC-4**：實作見 `EBike.Core/Protocol/Aspep.cs`（移植自韌體 `CRC4_Lookup8`／`CRC4_Lookup4` 查表）。驗證方式：對完整 32-bit header 再算一次 CRC，結果為 0 即有效。
+- **DATA header**：`(payload_len << 4) | type`，len 佔 bit 4..16（13 bit）。本專案 `DATA_CRC=0`，payload 後**不**附加資料 CRC。
+- **BEACON header**：`0x5 | version<<4 | DATA_CRC<<7 | RX_maxSize<<8 | TXS_maxSize<<14 | TXA_maxSize<<21`。
+- **PING header**：`0x6 | cBit<<4 | cBit<<5 | Nbit<<6 | Nbit<<7 | ipID<<8 | packetNumber<<12`。
 
-## 3. 請求與回應
+### 1.3 能力協商與連線流程
+韌體能力（`mcp_config.c`）：`version=0、DATA_CRC=0、RX_maxSize=3、TXS_maxSize=3、TXA_maxSize=0`（同步 payload 上限 128 byte）。主機 BEACON 必須相符，基底值為 **0x0000C305**（再加 CRC-4）。
 
-| CMD | 名稱 | 請求 payload | 回應 payload（首 byte 為狀態） |
-|---|---|---|---|
-| `0x01` | PING | 無 | 狀態, u8 proto_ver, u8 fw_major, u8 fw_minor, u8 fw_patch, u8 node_id, u8 caps, u16 max_payload |
-| `0x02` | GET_PARAM | u16 id | 狀態, u16 id, i32 value |
-| `0x03` | SET_PARAM | u16 id, i32 value | 狀態, u16 id, i32 applied_value |
-| `0x04` | SAVE_PARAMS | 無 | 狀態（把目前參數寫入 Flash） |
-| `0x05` | RESET_PARAMS | 無 | 狀態（回復預設值，僅 RAM，需再 SAVE） |
-| `0x10` | STREAM_START | u16 period_ms | 狀態, u16 period_ms（10..2000） |
-| `0x11` | STREAM_STOP | 無 | 狀態 |
-| `0x12` | TARE | 無 | 狀態, i32 tare_offset（以目前荷重元讀值為零點） |
+```
+主機 ── BEACON ──▶ 韌體      （IDLE → CONFIGURED，韌體回 BEACON）
+主機 ◀─ BEACON ── 韌體
+主機 ── PING ────▶ 韌體      （CONFIGURED → CONNECTED，韌體回 PING）
+主機 ◀─ PING ──── 韌體
+主機 ── DATA(MCP 請求) ─▶ 韌體
+主機 ◀─ SYNC(MCP 回應) ── 韌體
+```
 
-`PING` 回應的固定資訊：
+### 1.4 MCP 幀
+ASPEP DATA payload 內即 MCP 幀：
 
-- `proto_ver` = 1，`fw` = 1.0.0，`node_id` = 8（t8），`max_payload` = 48
-- `caps` 位元遮罩：bit0 編碼器、bit1 荷重元（HX710）、bit2 加速度計、bit3 過流保護
-  （目前韌體實作 0x0B：編碼器 + 荷重元 + 過流）
+```
+[2-byte header][payload...]
+header = command | motor   （motor1 低位元 = 1；command 佔高 bits）
+```
 
-## 4. 事件
+常用命令（`mcp.h`）：
 
-### `0x40` TELEMETRY（t8 → PC，週期性，LEN = 24）
+| 命令 | 值 | 說明 |
+|------|----|------|
+| GET_MCP_VERSION | 0x00 | 讀協定版本 |
+| SET_DATA_ELEMENT | 0x08 | 寫暫存器 |
+| GET_DATA_ELEMENT | 0x10 | 讀暫存器 |
+| START_MOTOR | 0x18 | 啟動 |
+| STOP_MOTOR | 0x20 | 停止 |
+| STOP_RAMP | 0x28 | 停止斜坡 |
+| START_STOP | 0x30 | 依狀態啟／停 |
+| FAULT_ACK | 0x38 | 故障確認 |
+| SW_RESET | 0x78 | 軟體重置 |
 
-由 `STREAM_START` 啟動，`STREAM_STOP` 停止。未啟動時不送。
+**回應**：資料 bytes 之後補 **1 byte 狀態碼**（`0 = MCP_CMD_OK`）。執行型命令（START/STOP/FAULT_ACK）回應僅 1 byte 狀態。
 
-| offset | size | 型別 | 欄位 | 說明 |
-|---|---|---|---|---|
-| 0 | 4 | u32 | `tick_ms` | `HAL_GetTick()`，ms |
-| 4 | 2 | i16 | `rpm` | 輸出軸轉速（已平滑），rpm |
-| 6 | 2 | i16 | `speed_kmh_x10` | 車速 ×10（0.1 km/h） |
-| 8 | 4 | i32 | `count` | 四倍頻累積計數 |
-| 12 | 4 | i32 | `loadcell_raw` | HX710 最新原始讀值（24-bit 有號；無新資料時為上一次值） |
-| 16 | 2 | i16 | `accel_x` | QMA6100P X 原始值（未初始化時為 0） |
-| 18 | 2 | i16 | `accel_y` | QMA6100P Y |
-| 20 | 2 | i16 | `accel_z` | QMA6100P Z |
-| 22 | 1 | i8 | `dir` | 最近一次方向（+1 / -1 / 0 = 靜止） |
-| 23 | 1 | u8 | `flags` | bit0：`loadcell_raw` 至少收到過一次；bit1：編碼器活動中（rpm != 0） |
+### 1.5 DataID 與暫存器
+DataID（2 byte）佈局：`bit 0..2 馬達（1=motor1）｜bit 3..5 型別｜bit 6..15 元素 ID`。
+型別：`1=8bit(0x08)、2=16bit(0x10)、3=32bit(0x18)、5=RAW(0x28)`。
 
-## 5. 參數表
+UART 模式週期輪詢的暫存器（motor1，見 `UartPollSet`）：
 
-所有參數值在協定中一律是 `i32`，還原成工程單位由上位機的 schema 決定。
+| 暫存器 | DataID | 型別 | 內容／單位 |
+|--------|--------|------|-----------|
+| MC_REG_STATUS | 0x49 | u8 | MCI 狀態（0 IDLE／4 START／6 RUN／8 STOP／10,11 FAULT） |
+| MC_REG_SPEED_MEAS | 0x59 | i32 | 馬達機械轉速，**直接 rpm** |
+| MC_REG_BUS_VOLTAGE | 0x591 | u16 | 匯流排電壓，**整數伏特 V** |
+| MC_REG_HEATS_TEMP | 0x5D1 | i16 | 散熱片溫度，**°C** |
+| MC_REG_FAULTS_FLAGS | 0x19 | u32 | 故障旗標 |
+| MC_REG_ENCODER_SPEED | 0xB11 | i16 | 編碼器轉速 = rpm/6（還原需 **×6**） |
 
-| ID | key | 名稱 | 單位 | 範圍 | 預設 | 說明 |
-|---|---|---|---|---|---|---|
-| `0x0001` | `wheel_circ_mm` | 輪周長 | mm | 500..4000 | 1900 | 車速換算用 |
-| `0x0002` | `encoder_dir_sign` | 編碼器方向 | ±1 | -1 / 1 | 1 | 反了就設 -1 |
-| `0x0003` | `stream_period_ms` | 遙測週期 | ms | 10..2000 | 50 | 事件封包送出間隔 |
-| `0x0004` | `encoder_timeout_ms` | 靜止判定時間 | ms | 50..2000 | 200 | 超過此時間無邊緣視為靜止 |
-| `0x0005` | `overcurrent_ma` | 過流閾值 | mA | 1000..33000 | 20000 | 換算 DAC1 門檻（見 `mc_protection.c`） |
-| `0x0006` | `tare_offset` | 荷重元零點 | counts | -8388608..8388607 | 0 | 淨值 = (raw - offset) × sign |
-| `0x0007` | `loadcell_scale_x100` | 荷重元比例 | counts/kg ×100 | 0..100000000 | 0 | 0 = 未校正，上位機只顯示 raw |
-| `0x0008` | `loadcell_sign` | 荷重元方向 | ±1 | -1 / 1 | 1 | 拉力/壓力符號 |
+- **GET**：payload 為一串 2-byte DataID；回應依序回傳各暫存器資料＋狀態 byte。
+- **調速（SET）**：寫 `MC_REG_SPEED_RAMP`（DataID 0x1A9，RAW），結構為
+  `[u16 size=6][i32 目標 rpm][u16 斜坡 ms]`；斜坡 0 表示立即生效。
+  韌體內部換算 `rpm * SPEED_UNIT / U_RPM`（SPEED_UNIT=10、U_RPM=60）。
 
-`SET_PARAM` 會立即生效（編碼器/過流門檻）但只存在 RAM；`SAVE_PARAMS` 才寫入 Flash 最後一頁
-（`FLASH_BASE + FLASH_SIZE - 2KB`），上電時 `Params_Init()` 會驗證 magic + CRC32 後載入。
+### 1.6 故障旗標（`mc_type.h`）
+`0x0002 過電壓｜0x0004 欠電壓｜0x0008 過溫度｜0x0010 啟動失敗｜0x0020 速度回授｜0x0040 過電流｜0x0080 軟體錯誤｜0x0400 驅動保護`。
 
-## 6. 建議連線流程
+---
 
-1. 開啟序列埠（115200 8N1），送 `PING`，檢查回應 `fw` 與 `node_id`。
-2. `GET_PARAM` 讀取全部參數 ID，填參數表。
-3. `SET_PARAM` 修改需要調整的參數；滿意後 `SAVE_PARAMS`。
-4. `STREAM_START(period_ms)` 開始即時波形；上位機錄製成 CSV。
-5. `TARE` 做荷重元歸零（空載時呼叫），再 `SAVE_PARAMS`。
+## 2. CAN BUS — can_motor 協定
+
+### 2.1 實體層
+- FDCAN1，**Classic CAN、500 kbit/s、11-bit 標準 ID**，腳位 PA11 (RX)／PA12 (TX)，取樣點 87.5%。
+- 上位機使用 **PEAK PCAN-USB**，透過 `PCANBasic.dll`（PCAN-Basic）P/Invoke；需先安裝 PEAK 驅動。
+  通道 `PCAN_USBBUS1 = 0x51`，鮑率 `PCAN_BAUD_500K = 0x001C`。
+
+### 2.2 ID 一覽
+| ID | 方向 | 週期 | 說明 |
+|----|------|------|------|
+| 0x100 | 主機→驅動 | 事件 | 命令幀 |
+| 0x101 | 驅動→主機 | 100 ms | 狀態幀 |
+| 0x102 | 驅動→主機 | 100 ms | 故障幀 |
+| 0x103 | 驅動→主機 | 100 ms | HALL／車速幀 |
+| 0x104 | 驅動→主機 | 100 ms | 輪／里程幀 |
+
+### 2.3 命令幀 0x100（8 byte）
+```
+byte 0    : opcode
+byte 1..7 : 依 opcode（保留填 0）
+```
+| opcode | 名稱 | 參數 |
+|--------|------|------|
+| 0x00 | STOP | — |
+| 0x01 | START | — |
+| 0x02 | SET_SPEED | byte1..2 = i16 目標 rpm；byte3..4 = u16 斜坡 ms（0=保持） |
+| 0x03 | ACK_FAULT | — |
+| 0x04 | SET_WHEEL_DIA | byte1..2 = u16 輪徑 mm（50..3200） |
+| 0x05 | SET_WHEEL_CIRC | byte1..2 = u16 輪周 mm（100..10000） |
+
+> 注意：輪徑／輪周參數放在 **byte1..2**（以 `can_motor.c` 程式為準，`CanMotor_GetU16(&data[1])`）。
+> SET_SPEED 的 rpm 會被韌體鉗制於 0..4500（`MAX_APPLICATION_SPEED_RPM`），負值視為 0。
+
+### 2.4 狀態幀 0x101（8 byte）
+```
+byte 0..1 : i16 編碼器轉速 rpm（減速軸）
+byte 2..3 : u16 輪速 rpm（PB12 脈衝，停止時 0）
+byte 4..5 : i16 馬達機械轉速 rpm（MCSDK 估測）
+byte 6    : MCI 狀態（0 IDLE／4 START／6 RUN／8 STOP／10,11 FAULT）
+byte 7    : flags（bit0 運轉中／bit1 故障 active／bit2 故障未確認）
+```
+
+### 2.5 故障幀 0x102（4 byte）
+```
+byte 0..1 : u16 目前故障
+byte 2..3 : u16 曾發生故障
+```
+
+### 2.6 HALL／車速幀 0x103（8 byte）
+```
+byte 0..1 : i16 HALL 機械轉速 rpm
+byte 2..3 : u16 車速（0.1 km/h）
+byte 4    : flags（bit0 HALL 可靠）
+byte 5..7 : 保留 0
+```
+
+### 2.7 輪／里程幀 0x104（8 byte）
+```
+byte 0..3 : u32 里程 m
+byte 4..5 : u16 目前輪周 mm
+byte 6    : flags（bit0 脈衝活動）
+byte 7    : 保留 0
+```
+
+---
+
+## 3. 軟體實作對照
+
+| 檔案 | 責任 |
+|------|------|
+| `EBike.Core/Protocol/Aspep.cs` | CRC-4、BEACON/PING/DATA 編解码、串流解析 |
+| `EBike.Core/Protocol/Mcp.cs` | MCP 命令／DataID／GET/SET／調速幀、輪詢集合 |
+| `EBike.Core/Protocol/CanProtocol.cs` | CAN 0x100~0x104 編解码、MCI 狀態／故障文字 |
+| `EBike.Core/Transport/SerialTransport.cs` | UART 串列傳輸（921600 8N1） |
+| `EBike.Core/Transport/PcanTransport.cs` | PCAN-Basic P/Invoke |
+| `EBike.Core/Device/UartDeviceLink.cs` | ASPEP 握手＋MCP 輪詢＋控制命令 |
+| `EBike.Core/Device/CanDeviceLink.cs` | PCAN 接收迴圈＋命令發送＋輪徑／輪周 |
+| `EBike.Core/DeviceSample.cs` | 正規化取樣模型（各模式欄位子集） |
+| `EBike.App/PortSelectWindow.xaml` | 啟動選埠（UART／CAN／模擬） |
+| `EBike.App/MainWindow.xaml` | 各模式圖表／控制面板 |
+
+### 各模式圖表
+- **UART**：馬達轉速／匯流排電壓／散熱片溫度／編碼器轉速。
+- **CAN**：馬達＋編碼器轉速／車速／輪速／累積里程。
+- **模擬**：輸出轉速／車速／荷重元原始讀值／加速度（原有行為）。
+
+### CSV 錄製
+- 模擬模式沿用 `CsvRecorder`（`time_s,tick_ms,rpm,...`），支援回放。
+- UART／CAN 模式使用 `DeviceCsvRecorder`（通用超集欄位），錄製硬體取樣；回放僅限模擬模式。

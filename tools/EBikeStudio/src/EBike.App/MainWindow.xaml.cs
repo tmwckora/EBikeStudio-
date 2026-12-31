@@ -7,6 +7,8 @@ using System.Windows.Controls;
 using System.Windows.Media;
 using System.Windows.Threading;
 using EBike.Core;
+using EBike.Core.Device;
+using EBike.Core.Protocol;
 using Microsoft.Win32;
 
 namespace EBike.App;
@@ -15,15 +17,13 @@ public partial class MainWindow : Window
 {
     private const double LiveWindowSeconds = 10.0;
 
-    /// <summary>In-memory stand-in for the firmware parameter store until the link is wired up.</summary>
-    private readonly Dictionary<ParamId, int> _mockDevice = new();
+    private readonly LinkMode _mode;
+    private readonly LinkSelection _selection;
 
+    // ---- simulation state ----
+    private readonly Dictionary<ParamId, int> _mockDevice = new();
     private readonly List<ParamRow> _rows = new();
     private readonly ConcurrentQueue<Telemetry> _pending = new();
-
-    private readonly DispatcherTimer _uiTimer;
-    private readonly DispatcherTimer _rateTimer;
-
     private ITelemetrySource? _source;
     private CsvRecorder? _recorder;
     private string? _recordPath;
@@ -32,19 +32,34 @@ public partial class MainWindow : Window
     private int _samplesThisSecond;
     private int _ratePerSec;
 
-    public MainWindow()
+    // ---- hardware state ----
+    private readonly ConcurrentQueue<DeviceSample> _devicePending = new();
+    private IDeviceLink? _link;
+    private DeviceCsvRecorder? _deviceRecorder;
+    private string? _deviceRecordPath;
+    private long? _deviceFirstTick;
+    private DeviceSample? _lastSample;
+    private int _deviceSamplesThisSecond;
+    private int _deviceRatePerSec;
+
+    private readonly DispatcherTimer _uiTimer;
+    private readonly DispatcherTimer _rateTimer;
+
+    public MainWindow() : this(LinkSelection.Simulation) { }
+
+    public MainWindow(LinkSelection selection)
     {
         InitializeComponent();
+        _selection = selection;
+        _mode = selection.Mode;
 
-        foreach (var def in ParamCatalog.All)
-        {
-            _rows.Add(new ParamRow(def));
-        }
+        foreach (var def in ParamCatalog.All) _rows.Add(new ParamRow(def));
         ParamGrid.ItemsSource = _rows;
         ResetMockDevice();
         RefreshGridFromMock();
 
         InitCharts();
+        ApplyMode();
 
         _uiTimer = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(33) };
         _uiTimer.Tick += UiTimer_Tick;
@@ -59,41 +74,89 @@ public partial class MainWindow : Window
 
     // ------------------------------------------------------------------ setup
 
+    private void ApplyMode()
+    {
+        bool sim = _mode == LinkMode.Simulation;
+
+        SimPanel.Visibility = sim ? Visibility.Visible : Visibility.Collapsed;
+        DevicePanel.Visibility = sim ? Visibility.Collapsed : Visibility.Visible;
+        StartSimBtn.Visibility = sim ? Visibility.Visible : Visibility.Collapsed;
+        StopSimBtn.Visibility = sim ? Visibility.Visible : Visibility.Collapsed;
+        ConnectBtn.Visibility = sim ? Visibility.Collapsed : Visibility.Visible;
+        DisconnectBtn.Visibility = sim ? Visibility.Collapsed : Visibility.Visible;
+        OpenCsvBtn.Visibility = sim ? Visibility.Visible : Visibility.Collapsed;
+
+        if (sim)
+        {
+            SourceText.Text = "資料來源：模擬訊號";
+            return;
+        }
+
+        WheelPanel.Visibility = _mode == LinkMode.Can ? Visibility.Visible : Visibility.Collapsed;
+        if (_mode == LinkMode.Uart)
+        {
+            LinkNameText.Text = $"UART ASPEP（{_selection.PortName}）";
+            SourceText.Text = $"資料來源：UART ASPEP @ {_selection.PortName}（921600 8N1）";
+        }
+        else
+        {
+            LinkNameText.Text = $"CAN PCAN-USB（通道 0x{_selection.PcanChannel:X2}）";
+            SourceText.Text = "資料來源：CAN PCAN-USB @ 500 kbit/s";
+        }
+    }
+
     private void InitCharts()
     {
-        RpmChart.Title = "輸出轉速";
-        RpmChart.AddSeries("rpm", Color.FromRgb(0x4F, 0xC3, 0xF7), "rpm");
+        switch (_mode)
+        {
+            case LinkMode.Uart:
+                RpmChart.Title = "馬達轉速";
+                RpmChart.AddSeries("rpm", Color.FromRgb(0x4F, 0xC3, 0xF7), "rpm");
+                SpeedChart.Title = "匯流排電壓";
+                SpeedChart.AddSeries("V", Color.FromRgb(0x81, 0xC7, 0x84), "V");
+                LoadChart.Title = "散熱片溫度";
+                LoadChart.AddSeries("°C", Color.FromRgb(0xFF, 0xB7, 0x4D), "°C");
+                AccelChart.Title = "編碼器轉速";
+                AccelChart.AddSeries("enc", Color.FromRgb(0xAB, 0x47, 0xBC), "rpm");
+                break;
 
-        SpeedChart.Title = "車速";
-        SpeedChart.AddSeries("km/h", Color.FromRgb(0x81, 0xC7, 0x84), "km/h");
+            case LinkMode.Can:
+                RpmChart.Title = "馬達轉速";
+                RpmChart.AddSeries("motor", Color.FromRgb(0x4F, 0xC3, 0xF7), "rpm");
+                RpmChart.AddSeries("encoder", Color.FromRgb(0x26, 0xC6, 0xDA), "rpm");
+                SpeedChart.Title = "車速";
+                SpeedChart.AddSeries("km/h", Color.FromRgb(0x81, 0xC7, 0x84), "km/h");
+                LoadChart.Title = "輪速";
+                LoadChart.AddSeries("wheel", Color.FromRgb(0xFF, 0xB7, 0x4D), "rpm");
+                AccelChart.Title = "累積里程";
+                AccelChart.AddSeries("km", Color.FromRgb(0xAB, 0x47, 0xBC), "km");
+                break;
 
-        LoadChart.Title = "荷重元原始讀值";
-        LoadChart.AddSeries("raw", Color.FromRgb(0xFF, 0xB7, 0x4D), "counts");
-
-        AccelChart.Title = "加速度";
-        AccelChart.AddSeries("ax", Color.FromRgb(0xEF, 0x53, 0x50), "g");
-        AccelChart.AddSeries("ay", Color.FromRgb(0xAB, 0x47, 0xBC), "g");
-        AccelChart.AddSeries("az", Color.FromRgb(0x66, 0xBB, 0x6A), "g");
+            default:
+                RpmChart.Title = "輸出轉速";
+                RpmChart.AddSeries("rpm", Color.FromRgb(0x4F, 0xC3, 0xF7), "rpm");
+                SpeedChart.Title = "車速";
+                SpeedChart.AddSeries("km/h", Color.FromRgb(0x81, 0xC7, 0x84), "km/h");
+                LoadChart.Title = "荷重元原始讀值";
+                LoadChart.AddSeries("raw", Color.FromRgb(0xFF, 0xB7, 0x4D), "counts");
+                AccelChart.Title = "加速度";
+                AccelChart.AddSeries("ax", Color.FromRgb(0xEF, 0x53, 0x50), "g");
+                AccelChart.AddSeries("ay", Color.FromRgb(0xAB, 0x47, 0xBC), "g");
+                AccelChart.AddSeries("az", Color.FromRgb(0x66, 0xBB, 0x6A), "g");
+                break;
+        }
     }
 
     private void ResetMockDevice()
     {
         _mockDevice.Clear();
-        foreach (var def in ParamCatalog.All)
-        {
-            _mockDevice[def.Id] = def.Default;
-        }
+        foreach (var def in ParamCatalog.All) _mockDevice[def.Id] = def.Default;
     }
 
     private void RefreshGridFromMock()
     {
         foreach (var row in _rows)
-        {
-            if (_mockDevice.TryGetValue(row.Def.Id, out int raw))
-            {
-                row.SetRaw(raw);
-            }
-        }
+            if (_mockDevice.TryGetValue(row.Def.Id, out int raw)) row.SetRaw(raw);
     }
 
     private static bool TryParseRaw(ParamDefinition def, string text, out int raw, out string error)
@@ -152,7 +215,7 @@ public partial class MainWindow : Window
                 _mockDevice[row.Def.Id] = raw;
                 applied++;
             }
-            row.SetRaw(raw); // normalise the text (e.g. "1900.0" -> "1900")
+            row.SetRaw(raw);
         }
 
         ParamStatusText.Text = errors.Count == 0
@@ -182,11 +245,7 @@ public partial class MainWindow : Window
 
     private void SaveProfileBtn_Click(object sender, RoutedEventArgs e)
     {
-        var dlg = new SaveFileDialog
-        {
-            Filter = "Profile (*.json)|*.json",
-            FileName = "t8_profile.json",
-        };
+        var dlg = new SaveFileDialog { Filter = "Profile (*.json)|*.json", FileName = "t8_profile.json" };
         if (dlg.ShowDialog(this) != true) return;
 
         var map = _mockDevice.ToDictionary(kv => ParamCatalog.Find(kv.Key)!.Key, kv => kv.Value);
@@ -278,28 +337,184 @@ public partial class MainWindow : Window
 
     private void OnTelemetry(Telemetry sample) => _pending.Enqueue(sample);
 
+    // --------------------------------------------------------- hardware link
+
+    private IDeviceLink CreateLink() => _mode switch
+    {
+        LinkMode.Uart => new UartDeviceLink(_selection.PortName ?? "COM1"),
+        LinkMode.Can => new CanDeviceLink(_selection.PcanChannel),
+        _ => throw new InvalidOperationException("非硬體模式"),
+    };
+
+    private async void ConnectBtn_Click(object sender, RoutedEventArgs e)
+    {
+        ConnectBtn.IsEnabled = false;
+        SetStatus("連線中…");
+        DeviceHintText.Text = "連線中…";
+
+        try
+        {
+            _link = CreateLink();
+            _link.SampleReceived += OnDeviceSample;
+            _link.Log += OnDeviceLog;
+
+            using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(10));
+            await _link.ConnectAsync(cts.Token);
+
+            ClearCharts();
+            ResetChartWindows();
+            _deviceFirstTick = null;
+            _lastSample = null;
+            _deviceSamplesThisSecond = 0;
+            _deviceRatePerSec = 0;
+
+            DisconnectBtn.IsEnabled = true;
+            SetDeviceControlsEnabled(true);
+            DeviceHintText.Text = "接收狀態中…";
+            SetStatus("已連線：" + _link.Name);
+        }
+        catch (Exception ex)
+        {
+            CleanupLink();
+            ConnectBtn.IsEnabled = true;
+            DeviceHintText.Text = "連線失敗：" + ex.Message;
+            SetStatus("連線失敗：" + ex.Message);
+        }
+    }
+
+    private void DisconnectBtn_Click(object sender, RoutedEventArgs e)
+    {
+        CleanupLink();
+        SetDeviceControlsEnabled(false);
+        DisconnectBtn.IsEnabled = false;
+        ConnectBtn.IsEnabled = true;
+        DeviceStateText.Text = "尚未連線";
+        DeviceFaultText.Text = "";
+        DeviceHintText.Text = "按「連線」開始接收狀態";
+        SetStatus("已中斷連線");
+    }
+
+    private void CleanupLink()
+    {
+        if (_link is null) return;
+        _link.SampleReceived -= OnDeviceSample;
+        _link.Log -= OnDeviceLog;
+        try { _link.Dispose(); } catch { /* ignore */ }
+        _link = null;
+    }
+
+    private void SetDeviceControlsEnabled(bool on)
+    {
+        StartMotorBtn.IsEnabled = on;
+        StopMotorBtn.IsEnabled = on;
+        AckFaultBtn.IsEnabled = on;
+        ApplySpeedBtn.IsEnabled = on;
+        ApplyDiaBtn.IsEnabled = on;
+        ApplyCircBtn.IsEnabled = on;
+    }
+
+    private void OnDeviceSample(DeviceSample sample) => _devicePending.Enqueue(sample);
+
+    private void OnDeviceLog(string message) => Dispatcher.BeginInvoke(() => SetStatus(message));
+
+    private async void StartMotorBtn_Click(object sender, RoutedEventArgs e)
+        => await RunDeviceOp(l => l.StartAsync(), "啟動");
+
+    private async void StopMotorBtn_Click(object sender, RoutedEventArgs e)
+        => await RunDeviceOp(l => l.StopAsync(), "停止");
+
+    private async void AckFaultBtn_Click(object sender, RoutedEventArgs e)
+        => await RunDeviceOp(l => l.AckFaultAsync(), "故障確認");
+
+    private async void ApplySpeedBtn_Click(object sender, RoutedEventArgs e)
+    {
+        if (!int.TryParse(SpeedTargetBox.Text.Trim(), NumberStyles.Integer, CultureInfo.InvariantCulture, out int rpm))
+        {
+            SetStatus("目標轉速必須是整數");
+            return;
+        }
+        if (!ushort.TryParse(RampMsBox.Text.Trim(), NumberStyles.Integer, CultureInfo.InvariantCulture, out ushort ramp))
+        {
+            SetStatus("斜坡時間必須是 0..65535 的整數");
+            return;
+        }
+        rpm = Math.Clamp(rpm, 0, CanProtocol.MaxSpeedRpm);
+        await RunDeviceOp(l => l.SetSpeedAsync(rpm, ramp), $"調速 {rpm} rpm");
+    }
+
+    private async void ApplyDiaBtn_Click(object sender, RoutedEventArgs e)
+    {
+        if (_link is not CanDeviceLink can) { SetStatus("此模式不支援輪徑設定"); return; }
+        if (!ushort.TryParse(WheelDiaBox.Text.Trim(), NumberStyles.Integer, CultureInfo.InvariantCulture, out ushort mm))
+        {
+            SetStatus("輪徑必須是整數");
+            return;
+        }
+        mm = Math.Clamp(mm, CanProtocol.MinWheelDiaMm, CanProtocol.MaxWheelDiaMm);
+        try { await can.SetWheelDiameterAsync(mm); SetStatus($"已送出輪徑 {mm} mm"); }
+        catch (Exception ex) { SetStatus("輪徑設定失敗：" + ex.Message); }
+    }
+
+    private async void ApplyCircBtn_Click(object sender, RoutedEventArgs e)
+    {
+        if (_link is not CanDeviceLink can) { SetStatus("此模式不支援輪周設定"); return; }
+        if (!ushort.TryParse(WheelCircBox.Text.Trim(), NumberStyles.Integer, CultureInfo.InvariantCulture, out ushort mm))
+        {
+            SetStatus("輪周必須是整數");
+            return;
+        }
+        mm = Math.Clamp(mm, CanProtocol.MinWheelCircMm, CanProtocol.MaxWheelCircMm);
+        try { await can.SetWheelCircumferenceAsync(mm); SetStatus($"已送出輪周 {mm} mm"); }
+        catch (Exception ex) { SetStatus("輪周設定失敗：" + ex.Message); }
+    }
+
+    private async Task RunDeviceOp(Func<IDeviceLink, Task> op, string name)
+    {
+        if (_link is null || !_link.IsConnected) { SetStatus("尚未連線"); return; }
+        try
+        {
+            await op(_link);
+            SetStatus(name + " 命令已送出");
+        }
+        catch (Exception ex)
+        {
+            SetStatus(name + " 失敗：" + ex.Message);
+        }
+    }
+
     // ------------------------------------------------------------- rendering
 
     private void UiTimer_Tick(object? sender, EventArgs e)
     {
-        bool got = false;
-
-        while (_pending.TryDequeue(out var t))
+        if (_mode == LinkMode.Simulation)
         {
-            got = true;
-            if (_firstTick is null) _firstTick = t.TickMs;
-
-            double x = unchecked(t.TickMs - _firstTick.Value) / 1000.0;
-            AppendTelemetry(x, t);
-            _samplesThisSecond++;
-            _lastTelemetry = t;
-            _recorder?.Write(new TelemetrySample(x, t));
+            bool got = false;
+            while (_pending.TryDequeue(out var t))
+            {
+                got = true;
+                if (_firstTick is null) _firstTick = t.TickMs;
+                double x = unchecked(t.TickMs - _firstTick.Value) / 1000.0;
+                AppendTelemetry(x, t);
+                _samplesThisSecond++;
+                _lastTelemetry = t;
+                _recorder?.Write(new TelemetrySample(x, t));
+            }
+            if (got) { InvalidateCharts(); UpdateStats(); }
         }
-
-        if (got)
+        else
         {
-            InvalidateCharts();
-            UpdateStats();
+            bool got = false;
+            while (_devicePending.TryDequeue(out var s))
+            {
+                got = true;
+                if (_deviceFirstTick is null) _deviceFirstTick = s.TickMs;
+                double x = (s.TickMs - _deviceFirstTick.Value) / 1000.0;
+                AppendDevice(x, s);
+                _deviceSamplesThisSecond++;
+                _lastSample = s;
+                _deviceRecorder?.Write(x, s);
+            }
+            if (got) { InvalidateCharts(); UpdateDeviceStats(); UpdateDeviceState(); }
         }
     }
 
@@ -307,7 +522,11 @@ public partial class MainWindow : Window
     {
         _ratePerSec = _samplesThisSecond;
         _samplesThisSecond = 0;
-        if (_source is not null) UpdateStats();
+        _deviceRatePerSec = _deviceSamplesThisSecond;
+        _deviceSamplesThisSecond = 0;
+
+        if (_mode == LinkMode.Simulation) { if (_source is not null) UpdateStats(); }
+        else if (_lastSample is not null) UpdateDeviceStats();
     }
 
     private void AppendTelemetry(double x, Telemetry t)
@@ -318,6 +537,30 @@ public partial class MainWindow : Window
         AccelChart.AddPoint(0, x, t.AccelXg);
         AccelChart.AddPoint(1, x, t.AccelYg);
         AccelChart.AddPoint(2, x, t.AccelZg);
+    }
+
+    private void AppendDevice(double x, DeviceSample s)
+    {
+        if (_mode == LinkMode.Uart)
+        {
+            AddIf(RpmChart, 0, x, s.MotorRpm);
+            AddIf(SpeedChart, 0, x, s.BusVoltageV);
+            AddIf(LoadChart, 0, x, s.TempC);
+            AddIf(AccelChart, 0, x, s.EncoderRpm);
+        }
+        else
+        {
+            AddIf(RpmChart, 0, x, s.MotorRpm);
+            AddIf(RpmChart, 1, x, s.EncoderRpm);
+            AddIf(SpeedChart, 0, x, s.SpeedKmh);
+            AddIf(LoadChart, 0, x, s.WheelRpm);
+            AddIf(AccelChart, 0, x, s.DistanceM.HasValue ? s.DistanceM.Value / 1000.0 : null);
+        }
+    }
+
+    private static void AddIf(ScopeChart chart, int series, double x, double? v)
+    {
+        if (v.HasValue) chart.AddPoint(series, x, v.Value);
     }
 
     private void InvalidateCharts()
@@ -352,6 +595,24 @@ public partial class MainWindow : Window
             $"rpm {t.Rpm,5}   |   車速 {t.SpeedKmh,5:0.0} km/h   |   count {t.Count}   |   dir {t.Direction}   |   荷重 {t.LoadcellRaw}   |   取樣 {_ratePerSec}/s";
     }
 
+    private void UpdateDeviceStats()
+    {
+        if (_lastSample is not { } s) return;
+        string rpm = s.MotorRpm?.ToString("0", CultureInfo.InvariantCulture) ?? "—";
+        string state = McStates.StateName(s.State);
+
+        StatsText.Text = _mode == LinkMode.Uart
+            ? $"rpm {rpm}   |   電壓 {s.BusVoltageV:0} V   |   溫度 {s.TempC:0} °C   |   狀態 {state}   |   取樣 {_deviceRatePerSec}/s"
+            : $"rpm {rpm}   |   車速 {s.SpeedKmh:0.0} km/h   |   里程 {(s.DistanceM ?? 0) / 1000.0:0.000} km   |   狀態 {state}   |   取樣 {_deviceRatePerSec}/s";
+    }
+
+    private void UpdateDeviceState()
+    {
+        if (_lastSample is not { } s) return;
+        DeviceStateText.Text = $"狀態：{McStates.StateName(s.State)}" + (s.Running ? "（運轉中）" : "");
+        DeviceFaultText.Text = "故障：" + McStates.FaultText(s.Faults);
+    }
+
     private void SetStatus(string text) => StatusText.Text = text;
 
     private void ClearBtn_Click(object sender, RoutedEventArgs e)
@@ -365,6 +626,12 @@ public partial class MainWindow : Window
 
     private void RecordBtn_Click(object sender, RoutedEventArgs e)
     {
+        if (_mode != LinkMode.Simulation)
+        {
+            RecordDevice();
+            return;
+        }
+
         if (_recorder is not null)
         {
             StopRecording("已停止錄製");
@@ -384,6 +651,37 @@ public partial class MainWindow : Window
             _recordPath = dlg.FileName;
             RecordBtn.Content = "■ 停止錄製";
             SetStatus($"錄製中 → {_recordPath}");
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+            SetStatus("無法建立檔案：" + ex.Message);
+        }
+    }
+
+    private void RecordDevice()
+    {
+        if (_deviceRecorder is not null)
+        {
+            _deviceRecorder.Dispose();
+            _deviceRecorder = null;
+            RecordBtn.Content = "● 開始錄製 CSV";
+            SetStatus($"已停止錄製 → {_deviceRecordPath}");
+            return;
+        }
+
+        var dlg = new SaveFileDialog
+        {
+            Filter = "CSV (*.csv)|*.csv",
+            FileName = $"ebike_{_mode}_{DateTime.Now:yyyyMMdd_HHmmss}.csv",
+        };
+        if (dlg.ShowDialog(this) != true) return;
+
+        try
+        {
+            _deviceRecorder = new DeviceCsvRecorder(dlg.FileName);
+            _deviceRecordPath = dlg.FileName;
+            RecordBtn.Content = "■ 停止錄製";
+            SetStatus($"錄製中 → {_deviceRecordPath}");
         }
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
         {
@@ -450,11 +748,9 @@ public partial class MainWindow : Window
     private void Shutdown()
     {
         StopSource();
-        if (_recorder is not null)
-        {
-            _recorder.Dispose();
-            _recorder = null;
-        }
+        CleanupLink();
+        if (_recorder is not null) { _recorder.Dispose(); _recorder = null; }
+        if (_deviceRecorder is not null) { _deviceRecorder.Dispose(); _deviceRecorder = null; }
         _uiTimer.Stop();
         _rateTimer.Stop();
     }
